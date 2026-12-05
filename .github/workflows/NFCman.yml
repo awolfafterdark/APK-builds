@@ -2,10 +2,6 @@ name: Build NFCman (Ultra Self-Healing)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
-    paths:
-      - '.github/workflows/build-nfcman.yml'
 
 jobs:
   build:
@@ -100,6 +96,15 @@ jobs:
               with open(path, "w", encoding="utf-8") as f:
                   f.write(content)
 
+          def clean_xml(text):
+              """Ensure <?xml ...?> is at line 1, col 1 with no leading whitespace or BOM."""
+              text = text.lstrip("\ufeff \t\r\n")
+              m = re.search(r"<\?xml\b[^>]*\?>", text)
+              if m and m.start() > 0:
+                  decl = m.group(0)
+                  text = decl + "\n" + text[:m.start()] + text[m.end():]
+              return text
+
           # =====================================================================
           # 1. DYNAMIC SCAFFOLDING & RESOURCE NORMALIZATION
           # =====================================================================
@@ -121,10 +126,10 @@ jobs:
               manifests = glob.glob(os.path.join(SRC_ROOT, "**/AndroidManifest.xml"), recursive=True)
               if not manifests:
                   raise RuntimeError("AndroidManifest.xml not found in cloned repository.")
-              shutil.copy2(manifests[0], MANIFEST_PATH)
-              log(f"[Scaffold] Copied manifest from {manifests[0]}")
+              write_file(MANIFEST_PATH, clean_xml(read_file(manifests[0])))
+              log(f"[Scaffold] Copied & cleaned manifest from {manifests[0]}")
 
-              # Copy Java/Kotlin sources and auto-align package paths
+              # Copy Java sources and auto-align package paths
               code_files = glob.glob(os.path.join(SRC_ROOT, "**/*.java"), recursive=True)
               for cf in code_files:
                   text = read_file(cf).lstrip("\ufeff")
@@ -147,7 +152,7 @@ jobs:
                   for root, _, files in os.walk(android_res_root):
                       folder = os.path.basename(root)
                       for fname in files:
-                          if not fname.endswith(".xml") and not fname.endswith((".png", ".webp", ".jpg")):
+                          if not fname.endswith((".xml", ".png", ".webp", ".jpg")):
                               continue
                           src_f = os.path.join(root, fname)
                           if folder in ("layout", "values", "drawable", "menu", "anim", "raw", "xml") or folder.startswith(("mipmap", "drawable-", "values-")):
@@ -157,10 +162,10 @@ jobs:
                           os.makedirs(dest_dir, exist_ok=True)
                           dest_f = os.path.join(dest_dir, fname)
                           if fname.endswith(".xml"):
-                              write_file(dest_f, read_file(src_f).lstrip("\ufeff"))
+                              write_file(dest_f, clean_xml(read_file(src_f)))
                           else:
                               shutil.copy2(src_f, dest_f)
-                  log(f"[Scaffold] Normalized resources from {android_res_root}")
+                  log(f"[Scaffold] Normalized & cleaned resources from {android_res_root}")
 
               # gradle.properties
               write_file(PROPS_PATH, """org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
@@ -351,7 +356,7 @@ jobs:
           def sanitize_manifest():
               if not os.path.exists(MANIFEST_PATH):
                   return
-              content = read_file(MANIFEST_PATH)
+              content = clean_xml(read_file(MANIFEST_PATH))
 
               pkg_m = re.search(r'\bpackage\s*=\s*"([^"]+)"', content)
               if pkg_m:
@@ -570,6 +575,15 @@ jobs:
           def heal_from_log(output, applied_fixes, added_deps):
               healed = False
 
+              # 0. Malformed XML declaration (leading whitespace/content before <?xml)
+              for fpath in set(re.findall(r"([^\s:]+\.xml):\d+:\d+:.*processing instruction target matching", output)):
+                  fix_id = f"clean_xml:{fpath}"
+                  if fix_id not in applied_fixes and os.path.exists(fpath):
+                      write_file(fpath, clean_xml(read_file(fpath)))
+                      applied_fixes.add(fix_id)
+                      log(f"[Auto-Heal] Cleaned XML declaration in {os.path.basename(fpath)}")
+                      healed = True
+
               # 1. Missing Android SDK platforms or build-tools
               for plat in set(re.findall(r"Failed to find target with hash string '(android-\d+)'", output)):
                   if install_sdk_component(f"platforms;{plat}", applied_fixes):
@@ -638,12 +652,11 @@ jobs:
                       healed = True
 
               # 8. Missing R.<type>.<name> symbols in Java code
-              for rtype, rname in set(re.findall(
+              for rname, rtype in set(re.findall(
                   r"cannot find symbol[\s\S]{0,200}?symbol:\s+variable\s+([a-zA-Z0-9_]+)[\s\S]{0,120}?location:\s+class\s+R\.([a-zA-Z0-9_]+)",
                   output
               )):
-                  # Note: group 1 is variable name, group 2 is resource type
-                  if ensure_resource(rname, rtype, applied_fixes):
+                  if ensure_resource(rtype, rname, applied_fixes):
                       healed = True
 
               # 9. Missing standard Java/Android class imports
