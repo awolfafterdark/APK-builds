@@ -1,0 +1,154 @@
+name: Build English Android APKs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-translated-apks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone upstream repository
+        run: |
+          git clone --depth 1 https://github.com/liaru-lab/android-nfc-hce-mifare-demo.git upstream
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install free translator (no API key required)
+        run: pip install --quiet deep-translator
+
+      - name: Translate Android UI (XML & Kotlin) to English
+        working-directory: upstream
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+          import time
+          import xml.etree.ElementTree as ET
+          from deep_translator import GoogleTranslator
+
+          translator = GoogleTranslator(source='auto', target='en')
+          cache = {}
+
+          # Matches non-ASCII characters (e.g., CJK, accented scripts)
+          NON_ASCII_RE = re.compile(r'[^\x00-\x7F]')
+
+          # Matches tokens that must not be altered by translation:
+          # Kotlin interpolation (${...}, $var), printf/Android formatters (%1$s, %d), escape sequences (\n, \t)
+          PLACEHOLDER_RE = re.compile(
+              r'(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%(?:\d+\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z%]|\\[ntr"\'\\])'
+          )
+
+          def translate_safe(text: str) -> str:
+              if not text or not NON_ASCII_RE.search(text):
+                  return text
+              if text in cache:
+                  return cache[text]
+
+              # Mask placeholders so the translator cannot corrupt syntax
+              tokens = []
+              def mask(match):
+                  tokens.append(match.group(0))
+                  return f'__PH{len(tokens) - 1}__'
+
+              masked = PLACEHOLDER_RE.sub(mask, text)
+              try:
+                  translated = translator.translate(masked) or text
+                  time.sleep(0.15)  # Gentle pacing to avoid rate limits
+              except Exception as e:
+                  print(f"Warning: translation failed for {text!r}: {e}")
+                  return text
+
+              # Restore placeholders (case-insensitive in case translator altered casing)
+              for idx, token in enumerate(tokens):
+                  translated = re.sub(
+                      rf'__PH\s*{idx}\s*__',
+                      lambda _, t=token: t,
+                      translated,
+                      flags=re.IGNORECASE,
+                  )
+
+              cache[text] = translated
+              return translated
+
+          def escape_android_xml(text: str) -> str:
+              # Android strings.xml requires escaping unescaped single quotes
+              return re.sub(r"(?<!\\)'", r"\'", text)
+
+          # 1. Translate all Android strings.xml files
+          for root_dir, _, files in os.walk('.'):
+              for fname in files:
+                  if fname == 'strings.xml' and 'res' in root_dir:
+                      path = os.path.join(root_dir, fname)
+                      print(f"Translating XML: {path}")
+                      tree = ET.parse(path)
+                      root = tree.getroot()
+                      for elem in root.iter('string'):
+                          if elem.get('translatable') == 'false':
+                              continue
+                          if elem.text and NON_ASCII_RE.search(elem.text):
+                              elem.text = escape_android_xml(translate_safe(elem.text))
+                      tree.write(path, encoding='utf-8', xml_declaration=True)
+
+          # 2. Translate non-ASCII string literals in Kotlin UI source files
+          # Matches standard double-quoted Kotlin strings while respecting escaped quotes
+          KT_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+          target_roots = ['card-app/src/main', 'reader-app/src/main', 'reader-app/src/debug']
+          for target in target_roots:
+              if not os.path.exists(target):
+                  continue
+              for root_dir, _, files in os.walk(target):
+                  for fname in files:
+                      if not fname.endswith('.kt'):
+                          continue
+                      path = os.path.join(root_dir, fname)
+                      with open(path, 'r', encoding='utf-8') as f:
+                          content = f.read()
+
+                      if not NON_ASCII_RE.search(content):
+                          continue
+
+                      print(f"Translating Kotlin strings: {path}")
+
+                      def replace_kt_string(match):
+                          inner = match.group(1)
+                          if not NON_ASCII_RE.search(inner):
+                              return match.group(0)
+                          translated = translate_safe(inner)
+                          # Escape any raw double quotes introduced by the translator
+                          translated = re.sub(r'(?<!\\)"', r'\"', translated)
+                          return f'"{translated}"'
+
+                      updated = KT_STRING_RE.sub(replace_kt_string, content)
+                      with open(path, 'w', encoding='utf-8') as f:
+                          f.write(updated)
+          EOF
+
+      - name: Grant execute permission for Gradle wrapper
+        working-directory: upstream
+        run: chmod +x gradlew
+
+      - name: Build Card & Reader APKs
+        working-directory: upstream
+        run: ./gradlew :card-app:assembleDebug :reader-app:assembleDebug
+
+      - name: Upload built APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-nfc-hce-mifare-demo-en-apks
+          path: |
+            upstream/card-app/build/outputs/apk/debug/*.apk
+            upstream/reader-app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
