@@ -1,0 +1,743 @@
+name: Build NFCman (Ultra Self-Healing)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/build-nfcman.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Clone NFCman Repository (With Archive Fallback)
+        run: |
+          set -e
+          REPO_URL="https://github.com/0u44/NFCman"
+          SUCCESS=0
+          for i in 1 2 3; do
+            rm -rf src
+            if git clone --depth 1 "${REPO_URL}.git" src; then
+              SUCCESS=1
+              break
+            fi
+            echo "[Retry $i/3] git clone failed, retrying in 5s..."
+            sleep 5
+          done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "[Fallback] Downloading repository ZIP archive..."
+            for branch in main master; do
+              if curl -fsSL "${REPO_URL}/archive/refs/heads/${branch}.zip" -o repo.zip; then
+                unzip -q repo.zip
+                mv "NFCman-${branch}" src
+                rm -f repo.zip
+                SUCCESS=1
+                break
+              fi
+            done
+          fi
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "ERROR: Could not fetch NFCman repository via git or archive."
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Scaffold Project & Run Multi-Tier Self-Healing Build Engine
+        run: |
+          python3 - << 'EOF'
+          import glob
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          SRC_ROOT = os.path.abspath("src")
+          PROJ_ROOT = os.path.abspath("build-proj")
+          MANIFEST_PATH = os.path.join(PROJ_ROOT, "app/src/main/AndroidManifest.xml")
+          GRADLE_PATH = os.path.join(PROJ_ROOT, "app/build.gradle")
+          ROOT_GRADLE_PATH = os.path.join(PROJ_ROOT, "build.gradle")
+          PROPS_PATH = os.path.join(PROJ_ROOT, "gradle.properties")
+          RES_DIR = os.path.join(PROJ_ROOT, "app/src/main/res")
+          JAVA_DIR = os.path.join(PROJ_ROOT, "app/src/main/java")
+          DIAG_LOG = os.path.abspath("build-diagnostics.log")
+
+          diag_lines = []
+
+          def log(msg):
+              print(msg, flush=True)
+              diag_lines.append(msg)
+
+          def write_diag():
+              with open(DIAG_LOG, "w", encoding="utf-8") as f:
+                  f.write("\n".join(diag_lines) + "\n")
+
+          def read_file(path):
+              with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                  return f.read()
+
+          def write_file(path, content):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+
+          # =====================================================================
+          # 1. DYNAMIC SCAFFOLDING & RESOURCE NORMALIZATION
+          # =====================================================================
+          def scaffold_project(agp_version="8.5.2", compile_sdk=34, target_sdk=34, min_sdk=21):
+              if os.path.exists(PROJ_ROOT):
+                  shutil.rmtree(PROJ_ROOT)
+
+              for sub in [
+                  "app/src/main/java",
+                  "app/src/main/res/xml",
+                  "app/src/main/res/layout",
+                  "app/src/main/res/values",
+                  "app/src/main/res/drawable",
+                  "app/src/main/res/mipmap-anydpi-v26",
+              ]:
+                  os.makedirs(os.path.join(PROJ_ROOT, sub), exist_ok=True)
+
+              # Locate AndroidManifest.xml dynamically
+              manifests = glob.glob(os.path.join(SRC_ROOT, "**/AndroidManifest.xml"), recursive=True)
+              if not manifests:
+                  raise RuntimeError("AndroidManifest.xml not found in cloned repository.")
+              shutil.copy2(manifests[0], MANIFEST_PATH)
+              log(f"[Scaffold] Copied manifest from {manifests[0]}")
+
+              # Copy Java/Kotlin sources and auto-align package paths
+              code_files = glob.glob(os.path.join(SRC_ROOT, "**/*.java"), recursive=True)
+              for cf in code_files:
+                  text = read_file(cf).lstrip("\ufeff")
+                  pkg_m = re.search(r"^\s*package\s+([a-zA-Z0-9_.]+)\s*;", text, re.MULTILINE)
+                  if pkg_m:
+                      rel_dir = pkg_m.group(1).replace(".", os.sep)
+                      dest = os.path.join(JAVA_DIR, rel_dir, os.path.basename(cf))
+                  else:
+                      dest = os.path.join(JAVA_DIR, os.path.basename(cf))
+                  write_file(dest, text)
+              log(f"[Scaffold] Normalized {len(code_files)} Java source files into {JAVA_DIR}")
+
+              # Normalize misplaced Android XML resources
+              android_res_root = os.path.join(SRC_ROOT, "android", "res")
+              if not os.path.isdir(android_res_root):
+                  res_candidates = glob.glob(os.path.join(SRC_ROOT, "**/res"), recursive=True)
+                  android_res_root = res_candidates[0] if res_candidates else ""
+
+              if android_res_root and os.path.isdir(android_res_root):
+                  for root, _, files in os.walk(android_res_root):
+                      folder = os.path.basename(root)
+                      for fname in files:
+                          if not fname.endswith(".xml") and not fname.endswith((".png", ".webp", ".jpg")):
+                              continue
+                          src_f = os.path.join(root, fname)
+                          if folder in ("layout", "values", "drawable", "menu", "anim", "raw", "xml") or folder.startswith(("mipmap", "drawable-", "values-")):
+                              dest_dir = os.path.join(RES_DIR, folder)
+                          else:
+                              dest_dir = os.path.join(RES_DIR, "xml")
+                          os.makedirs(dest_dir, exist_ok=True)
+                          dest_f = os.path.join(dest_dir, fname)
+                          if fname.endswith(".xml"):
+                              write_file(dest_f, read_file(src_f).lstrip("\ufeff"))
+                          else:
+                              shutil.copy2(src_f, dest_f)
+                  log(f"[Scaffold] Normalized resources from {android_res_root}")
+
+              # gradle.properties
+              write_file(PROPS_PATH, """org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.enableJetifier=true
+          android.nonFinalResIds=false
+          android.nonTransitiveRClass=false
+          """)
+
+              # settings.gradle
+              write_file(os.path.join(PROJ_ROOT, "settings.gradle"), """pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://jitpack.io' }
+              }
+          }
+          rootProject.name = "NFCman"
+          include ':app'
+          """)
+
+              # Root build.gradle
+              write_file(ROOT_GRADLE_PATH, f"""plugins {{
+              id 'com.android.application' version '{agp_version}' apply false
+          }}
+          """)
+
+              # App build.gradle
+              write_file(GRADLE_PATH, f"""plugins {{
+              id 'com.android.application'
+          }}
+
+          android {{
+              namespace 'com.nfcclone.app'
+              compileSdk {compile_sdk}
+
+              defaultConfig {{
+                  applicationId 'com.nfcclone.app'
+                  minSdk {min_sdk}
+                  targetSdk {target_sdk}
+                  versionCode 1
+                  versionName '1.0'
+                  multiDexEnabled true
+              }}
+
+              buildFeatures {{
+                  buildConfig true
+                  viewBinding true
+              }}
+
+              compileOptions {{
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }}
+
+              packaging {{
+                  resources {{
+                      excludes += [
+                          'META-INF/DEPENDENCIES',
+                          'META-INF/LICENSE',
+                          'META-INF/LICENSE.txt',
+                          'META-INF/NOTICE',
+                          'META-INF/NOTICE.txt',
+                          'META-INF/*.kotlin_module',
+                          'META-INF/INDEX.LIST'
+                      ]
+                  }}
+              }}
+
+              lint {{
+                  abortOnError false
+                  checkReleaseBuilds false
+              }}
+          }}
+
+          configurations.all {{
+              // AUTO-EXCLUDES
+          }}
+
+          dependencies {{
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'com.google.android.material:material:1.12.0'
+              implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
+              implementation 'androidx.core:core:1.13.1'
+              implementation 'androidx.multidex:multidex:2.0.1'
+              // AUTO-DEPS
+          }}
+          """)
+
+          # =====================================================================
+          # 2. KNOWLEDGE BASES (DEPENDENCIES & STANDARD IMPORTS)
+          # =====================================================================
+          KNOWN_DEPS = {
+              "androidx.recyclerview": "androidx.recyclerview:recyclerview:1.3.2",
+              "androidx.cardview": "androidx.cardview:cardview:1.0.0",
+              "androidx.preference": "androidx.preference:preference:1.2.1",
+              "androidx.localbroadcastmanager": "androidx.localbroadcastmanager:localbroadcastmanager:1.1.0",
+              "androidx.lifecycle": "androidx.lifecycle:lifecycle-runtime:2.8.4",
+              "androidx.fragment": "androidx.fragment:fragment:1.8.2",
+              "androidx.viewpager2": "androidx.viewpager2:viewpager2:1.1.0",
+              "androidx.swiperefreshlayout": "androidx.swiperefreshlayout:swiperefreshlayout:1.1.0",
+              "androidx.work": "androidx.work:work-runtime:2.9.1",
+              "androidx.activity": "androidx.activity:activity:1.9.1",
+              "androidx.documentfile": "androidx.documentfile:documentfile:1.0.1",
+              "androidx.biometric": "androidx.biometric:biometric:1.1.0",
+              "androidx.security.crypto": "androidx.security:security-crypto:1.0.0",
+              "com.google.gson": "com.google.code.gson:gson:2.11.0",
+              "okhttp3": "com.squareup.okhttp3:okhttp:4.12.0",
+              "retrofit2": "com.squareup.retrofit2:retrofit:2.11.0",
+              "org.json": "org.json:json:20240303",
+              "org.apache.commons.codec": "commons-codec:commons-codec:1.17.1",
+              "org.apache.commons.io": "commons-io:commons-io:2.16.1",
+              "org.bouncycastle": "org.bouncycastle:bcprov-jdk18on:1.78.1",
+              "com.google.zxing": "com.google.zxing:core:3.5.3",
+              "timber.log": "com.jakewharton.timber:timber:5.0.1",
+              "org.greenrobot.eventbus": "org.greenrobot:eventbus:3.3.1",
+              "android.support.v4": "androidx.legacy:legacy-support-v4:1.0.0",
+              "android.support.v7": "androidx.appcompat:appcompat:1.7.0",
+              "android.support.design": "com.google.android.material:material:1.12.0",
+          }
+
+          COMMON_IMPORTS = {
+              "Log": "android.util.Log",
+              "Context": "android.content.Context",
+              "Intent": "android.content.Intent",
+              "IntentFilter": "android.content.IntentFilter",
+              "PendingIntent": "android.app.PendingIntent",
+              "Bundle": "android.os.Bundle",
+              "Handler": "android.os.Handler",
+              "Looper": "android.os.Looper",
+              "Build": "android.os.Build",
+              "View": "android.view.View",
+              "Button": "android.widget.Button",
+              "TextView": "android.widget.TextView",
+              "EditText": "android.widget.EditText",
+              "Toast": "android.widget.Toast",
+              "Uri": "android.net.Uri",
+              "File": "java.io.File",
+              "IOException": "java.io.IOException",
+              "List": "java.util.List",
+              "ArrayList": "java.util.ArrayList",
+              "Map": "java.util.Map",
+              "HashMap": "java.util.HashMap",
+              "Arrays": "java.util.Arrays",
+              "NfcAdapter": "android.nfc.NfcAdapter",
+              "Tag": "android.nfc.Tag",
+              "NdefMessage": "android.nfc.NdefMessage",
+              "NdefRecord": "android.nfc.NdefRecord",
+              "IsoDep": "android.nfc.tech.IsoDep",
+              "MifareClassic": "android.nfc.tech.MifareClassic",
+              "MifareUltralight": "android.nfc.tech.MifareUltralight",
+              "NfcA": "android.nfc.tech.NfcA",
+              "NfcB": "android.nfc.tech.NfcB",
+              "NfcF": "android.nfc.tech.NfcF",
+              "NfcV": "android.nfc.tech.NfcV",
+              "Ndef": "android.nfc.tech.Ndef",
+              "HostApduService": "android.nfc.cardemulation.HostApduService",
+              "AppCompatActivity": "androidx.appcompat.app.AppCompatActivity",
+              "AlertDialog": "androidx.appcompat.app.AlertDialog",
+              "ContextCompat": "androidx.core.content.ContextCompat",
+              "ActivityCompat": "androidx.core.app.ActivityCompat",
+              "FileProvider": "androidx.core.content.FileProvider",
+          }
+
+          VECTOR_PLACEHOLDER = '''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FF6200EE"
+                  android:pathData="M12,2A10,10 0 1,0 22,12A10,10 0 0,0 12,2Z"/>
+          </vector>
+          '''
+
+          # =====================================================================
+          # 3. SELF-HEALING HELPERS
+          # =====================================================================
+          def sanitize_manifest():
+              if not os.path.exists(MANIFEST_PATH):
+                  return
+              content = read_file(MANIFEST_PATH)
+
+              pkg_m = re.search(r'\bpackage\s*=\s*"([^"]+)"', content)
+              if pkg_m:
+                  pkg_name = pkg_m.group(1)
+                  content = re.sub(r'\s*\bpackage\s*=\s*"[^"]+"', "", content, count=1)
+                  g_content = read_file(GRADLE_PATH)
+                  g_content = re.sub(r"namespace\s+'[^']+'", f"namespace '{pkg_name}'", g_content)
+                  g_content = re.sub(r"applicationId\s+'[^']+'", f"applicationId '{pkg_name}'", g_content)
+                  write_file(GRADLE_PATH, g_content)
+                  log(f"[Pre-Flight] Synced manifest package '{pkg_name}' -> Gradle namespace/applicationId")
+
+              def ensure_exported(match):
+                  tag = match.group(0)
+                  if "android:exported=" not in tag and "<intent-filter" in tag:
+                      tag = re.sub(
+                          r"(<(?:activity|service|receiver|activity-alias)\b)",
+                          r'\1 android:exported="true"',
+                          tag,
+                          count=1,
+                      )
+                  return tag
+
+              content = re.sub(
+                  r"<(activity|service|receiver|activity-alias)\b.*?</\1>",
+                  ensure_exported,
+                  content,
+                  flags=re.DOTALL,
+              )
+
+              if "tools:" in content and "xmlns:tools=" not in content:
+                  content = content.replace(
+                      "<manifest",
+                      '<manifest xmlns:tools="http://schemas.android.com/tools"',
+                      1,
+                  )
+
+              write_file(MANIFEST_PATH, content)
+
+          def ensure_resource(res_type, name, applied_fixes):
+              fix_id = f"res:{res_type}/{name}"
+              if fix_id in applied_fixes:
+                  return False
+
+              if res_type in ("drawable", "mipmap"):
+                  target_dir = os.path.join(RES_DIR, "drawable" if res_type == "drawable" else "mipmap-anydpi-v26")
+                  target_file = os.path.join(target_dir, f"{name}.xml")
+                  if not os.path.exists(target_file):
+                      write_file(target_file, VECTOR_PLACEHOLDER)
+                      applied_fixes.add(fix_id)
+                      log(f"[Auto-Heal] Synthesized vector {res_type}/{name}.xml")
+                      return True
+                  return False
+
+              if res_type == "layout":
+                  target_file = os.path.join(RES_DIR, "layout", f"{name}.xml")
+                  if not os.path.exists(target_file):
+                      write_file(target_file, '<?xml version="1.0" encoding="utf-8"?>\n<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical"/>\n')
+                      applied_fixes.add(fix_id)
+                      log(f"[Auto-Heal] Synthesized placeholder layout/{name}.xml")
+                      return True
+                  return False
+
+              if res_type == "menu":
+                  target_file = os.path.join(RES_DIR, "menu", f"{name}.xml")
+                  if not os.path.exists(target_file):
+                      write_file(target_file, '<?xml version="1.0" encoding="utf-8"?>\n<menu xmlns:android="http://schemas.android.com/apk/res/android"/>\n')
+                      applied_fixes.add(fix_id)
+                      log(f"[Auto-Heal] Synthesized placeholder menu/{name}.xml")
+                      return True
+                  return False
+
+              if res_type == "xml":
+                  target_file = os.path.join(RES_DIR, "xml", f"{name}.xml")
+                  if not os.path.exists(target_file):
+                      write_file(target_file, '<?xml version="1.0" encoding="utf-8"?>\n<resources/>\n')
+                      applied_fixes.add(fix_id)
+                      log(f"[Auto-Heal] Synthesized placeholder xml/{name}.xml")
+                      return True
+                  return False
+
+              auto_file = os.path.join(RES_DIR, "values", f"auto_{res_type}s.xml")
+              xml_content = read_file(auto_file) if os.path.exists(auto_file) else '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n</resources>\n'
+              if f'name="{name}"' in xml_content:
+                  applied_fixes.add(fix_id)
+                  return False
+
+              entries = {
+                  "string": f'    <string name="{name}">{name}</string>\n',
+                  "color": f'    <color name="{name}">#FF6200EE</color>\n',
+                  "dimen": f'    <dimen name="{name}">16dp</dimen>\n',
+                  "bool": f'    <bool name="{name}">false</bool>\n',
+                  "integer": f'    <integer name="{name}">0</integer>\n',
+                  "style": f'    <style name="{name}" parent="Theme.AppCompat.Light.DarkActionBar"/>\n',
+                  "id": f'    <item type="id" name="{name}"/>\n',
+                  "array": f'    <string-array name="{name}"/>\n',
+              }
+              if res_type not in entries:
+                  return False
+
+              xml_content = xml_content.replace("</resources>", entries[res_type] + "</resources>")
+              write_file(auto_file, xml_content)
+              applied_fixes.add(fix_id)
+              log(f"[Auto-Heal] Added placeholder {res_type}/{name} in {os.path.basename(auto_file)}")
+              return True
+
+          def lookup_dependency(pkg_or_class):
+              for prefix, coord in KNOWN_DEPS.items():
+                  if pkg_or_class.startswith(prefix):
+                      return coord
+
+              # Fallback 1: Google Maven Repository (for androidx.* / com.google.android.*)
+              if pkg_or_class.startswith(("androidx.", "com.google.android.")):
+                  parts = pkg_or_class.split(".")
+                  group = ".".join(parts[:2]) if parts[0] == "androidx" else ".".join(parts[:3])
+                  url = f"https://dl.google.com/dl/android/maven2/{group.replace('.', '/')}/group-index.xml"
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "NFCman-UltraHealer/3.0"})
+                      with urllib.request.urlopen(req, timeout=10) as resp:
+                          root = ET.fromstring(resp.read())
+                          for child in root:
+                              versions = [v for v in child.attrib.get("versions", "").split(",") if "alpha" not in v and "beta" not in v and "rc" not in v]
+                              if versions:
+                                  return f"{group}:{child.tag}:{versions[-1]}"
+                  except Exception:
+                      pass
+
+              # Fallback 2: Maven Central Search API
+              queries = [f"fc:{pkg_or_class}"]
+              if "." in pkg_or_class:
+                  queries.append(f"c:{pkg_or_class.split('.')[-1]}")
+              for query in queries:
+                  url = "https://search.maven.org/solrsearch/select?q=" + urllib.parse.quote(query) + "&rows=1&wt=json"
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "NFCman-UltraHealer/3.0"})
+                      with urllib.request.urlopen(req, timeout=10) as resp:
+                          data = json.loads(resp.read().decode("utf-8"))
+                          docs = data.get("response", {}).get("docs", [])
+                          if docs:
+                              d = docs[0]
+                              ver = d.get("latestVersion") or d.get("v")
+                              if d.get("g") and d.get("a") and ver:
+                                  return f"{d['g']}:{d['a']}:{ver}"
+                  except Exception:
+                      pass
+              return None
+
+          def add_dependency(coord, applied_fixes, added_deps):
+              fix_id = f"dep:{coord}"
+              if not coord or fix_id in applied_fixes:
+                  return False
+              g_content = read_file(GRADLE_PATH)
+              if coord in g_content:
+                  applied_fixes.add(fix_id)
+                  return False
+              g_content = g_content.replace("// AUTO-DEPS", f"implementation '{coord}'\n    // AUTO-DEPS")
+              write_file(GRADLE_PATH, g_content)
+              applied_fixes.add(fix_id)
+              added_deps.append(coord)
+              log(f"[Auto-Heal] Added dependency: {coord}")
+              return True
+
+          def remove_dependency(coord, added_deps):
+              g_content = read_file(GRADLE_PATH)
+              new_content = g_content.replace(f"    implementation '{coord}'\n", "")
+              if new_content != g_content:
+                  write_file(GRADLE_PATH, new_content)
+                  if coord in added_deps:
+                      added_deps.remove(coord)
+                  log(f"[Auto-Heal] Rolled back dependency: {coord}")
+                  return True
+              return False
+
+          def pre_scan_project(applied_fixes, added_deps):
+              import_re = re.compile(r"^\s*import\s+([a-zA-Z0-9_.]+);", re.MULTILINE)
+              for jf in glob.glob(os.path.join(JAVA_DIR, "**/*.java"), recursive=True):
+                  for m in import_re.finditer(read_file(jf)):
+                      imp = m.group(1)
+                      for prefix, coord in KNOWN_DEPS.items():
+                          if imp.startswith(prefix):
+                              add_dependency(coord, applied_fixes, added_deps)
+
+              # Pre-check manifest icon references so AAPT2 doesn't fail on missing icons
+              m_content = read_file(MANIFEST_PATH)
+              for rtype, rname in set(re.findall(r"@(mipmap|drawable)/([a-zA-Z0-9_]+)", m_content)):
+                  existing = glob.glob(os.path.join(RES_DIR, f"{rtype}*", f"{rname}.*"))
+                  if not existing:
+                      ensure_resource(rtype, rname, applied_fixes)
+
+          def install_sdk_component(pkg_id, applied_fixes):
+              fix_id = f"sdkpkg:{pkg_id}"
+              if fix_id in applied_fixes:
+                  return False
+              android_home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT", "")
+              sdkmgr = shutil.which("sdkmanager") or os.path.join(android_home, "cmdline-tools/latest/bin/sdkmanager")
+              if sdkmgr and os.path.exists(sdkmgr):
+                  log(f"[Auto-Heal] Installing missing Android SDK component: {pkg_id}")
+                  subprocess.run(f'yes | "{sdkmgr}" "{pkg_id}"', shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  applied_fixes.add(fix_id)
+                  return True
+              return False
+
+          def bump_sdk(field, new_ver, applied_fixes):
+              fix_id = f"sdk:{field}:{new_ver}"
+              if fix_id in applied_fixes:
+                  return False
+              g_content = read_file(GRADLE_PATH)
+              m = re.search(rf"\b{field}\s+(\d+)", g_content)
+              if m and int(m.group(1)) < int(new_ver):
+                  g_content = re.sub(rf"\b{field}\s+\d+", f"{field} {new_ver}", g_content, count=1)
+                  write_file(GRADLE_PATH, g_content)
+                  applied_fixes.add(fix_id)
+                  log(f"[Auto-Heal] Bumped {field} {m.group(1)} -> {new_ver}")
+                  return True
+              return False
+
+          def heal_from_log(output, applied_fixes, added_deps):
+              healed = False
+
+              # 1. Missing Android SDK platforms or build-tools
+              for plat in set(re.findall(r"Failed to find target with hash string '(android-\d+)'", output)):
+                  if install_sdk_component(f"platforms;{plat}", applied_fixes):
+                      healed = True
+              for bt in set(re.findall(r"Failed to find Build Tools revision ([0-9.]+)", output)):
+                  if install_sdk_component(f"build-tools;{bt}", applied_fixes):
+                      healed = True
+
+              # 2. AAPT2 missing resources
+              for rtype, rname in set(re.findall(
+                  r"resource (drawable|mipmap|string|color|dimen|style|id|bool|integer|array|layout|menu|xml)/([a-zA-Z0-9_.]+) .*?not found",
+                  output
+              )):
+                  if ensure_resource(rtype, rname, applied_fixes):
+                      healed = True
+
+              # 3. AAPT2 unknown XML attributes (strip offending attribute on reported file:line)
+              for fpath, lineno, attr in set(re.findall(
+                  r"([^\s:]+\.xml):(\d+):.*?attribute ([a-zA-Z0-9_:]+) .*?not found",
+                  output
+              )):
+                  fix_id = f"strip_attr:{fpath}:{lineno}:{attr}"
+                  if fix_id not in applied_fixes and os.path.exists(fpath):
+                      lines = read_file(fpath).splitlines(keepends=True)
+                      idx = int(lineno) - 1
+                      if 0 <= idx < len(lines):
+                          attr_short = attr.split(":")[-1]
+                          lines[idx] = re.sub(rf'\s+[a-zA-Z0-9_]+:{attr_short}\s*=\s*"[^"]*"', "", lines[idx])
+                          write_file(fpath, "".join(lines))
+                          applied_fixes.add(fix_id)
+                          log(f"[Auto-Heal] Stripped unknown attribute '{attr}' in {os.path.basename(fpath)}:{lineno}")
+                          healed = True
+
+              # 4. SDK version bumps (minSdk / compileSdk)
+              for req_min in set(re.findall(r"minSdkVersion \d+ cannot be smaller than version (\d+)", output)):
+                  if bump_sdk("minSdk", req_min, applied_fixes):
+                      healed = True
+              for req_compile in set(re.findall(r"compile against version (\d+) or later", output)):
+                  if bump_sdk("compileSdk", req_compile, applied_fixes):
+                      healed = True
+
+              # 5. Unresolvable auto-added dependency -> rollback
+              for bad_coord in set(re.findall(r"Could not find ([a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+)", output)):
+                  if remove_dependency(bad_coord, added_deps):
+                      healed = True
+
+              # 6. Duplicate class conflict -> rollback last auto-dep OR exclude legacy support group
+              if "Duplicate class " in output:
+                  if added_deps:
+                      if remove_dependency(added_deps[-1], added_deps):
+                          healed = True
+                  elif "exclude:com.android.support" not in applied_fixes:
+                      g_content = read_file(GRADLE_PATH).replace(
+                          "// AUTO-EXCLUDES",
+                          "exclude group: 'com.android.support'\n    // AUTO-EXCLUDES"
+                      )
+                      write_file(GRADLE_PATH, g_content)
+                      applied_fixes.add("exclude:com.android.support")
+                      log("[Auto-Heal] Excluded conflicting legacy com.android.support group")
+                      healed = True
+
+              # 7. Missing Java packages
+              for pkg in set(re.findall(r"error: package ([a-zA-Z0-9_.]+) does not exist", output)):
+                  coord = lookup_dependency(pkg)
+                  if coord and add_dependency(coord, applied_fixes, added_deps):
+                      healed = True
+
+              # 8. Missing R.<type>.<name> symbols in Java code
+              for rtype, rname in set(re.findall(
+                  r"cannot find symbol[\s\S]{0,200}?symbol:\s+variable\s+([a-zA-Z0-9_]+)[\s\S]{0,120}?location:\s+class\s+R\.([a-zA-Z0-9_]+)",
+                  output
+              )):
+                  # Note: group 1 is variable name, group 2 is resource type
+                  if ensure_resource(rname, rtype, applied_fixes):
+                      healed = True
+
+              # 9. Missing standard Java/Android class imports
+              for jf, sym in set(re.findall(
+                  r"([^\s:]+\.java):\d+: error: cannot find symbol[\s\S]{0,160}?symbol:\s+class\s+([A-Za-z0-9_]+)",
+                  output
+              )):
+                  if sym in COMMON_IMPORTS and os.path.exists(jf):
+                      imp_line = f"import {COMMON_IMPORTS[sym]};"
+                      fix_id = f"imp:{jf}:{sym}"
+                      if fix_id not in applied_fixes:
+                          src_txt = read_file(jf)
+                          if imp_line not in src_txt:
+                              src_txt = re.sub(
+                                  r"(package\s+[a-zA-Z0-9_.]+\s*;)",
+                                  rf"\1\n{imp_line}",
+                                  src_txt,
+                                  count=1,
+                              )
+                              write_file(jf, src_txt)
+                              applied_fixes.add(fix_id)
+                              log(f"[Auto-Heal] Injected '{imp_line}' into {os.path.basename(jf)}")
+                              healed = True
+
+              return healed
+
+          # =====================================================================
+          # 4. MULTI-TIER EXECUTION (PRIMARY + COMPATIBILITY FALLBACK PROFILE)
+          # =====================================================================
+          PROFILES = [
+              {"name": "Primary (AGP 8.5.2 / SDK 34)", "agp": "8.5.2", "compile_sdk": 34, "target_sdk": 34, "min_sdk": 21},
+              {"name": "Fallback (AGP 8.2.2 / SDK 33)", "agp": "8.2.2", "compile_sdk": 33, "target_sdk": 33, "min_sdk": 21},
+          ]
+
+          for profile in PROFILES:
+              log(f"\n==================== TIER: {profile['name']} ====================")
+              scaffold_project(
+                  agp_version=profile["agp"],
+                  compile_sdk=profile["compile_sdk"],
+                  target_sdk=profile["target_sdk"],
+                  min_sdk=profile["min_sdk"],
+              )
+              applied_fixes = set()
+              added_deps = []
+              sanitize_manifest()
+              pre_scan_project(applied_fixes, added_deps)
+
+              for attempt in range(1, 13):
+                  log(f"\n--- [{profile['name']}] Build Attempt {attempt}/12 ---")
+                  proc = subprocess.run(
+                      ["gradle", "assembleDebug", "--no-daemon", "--stacktrace"],
+                      cwd=PROJ_ROOT,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True,
+                  )
+                  output = proc.stdout
+                  if proc.returncode == 0:
+                      log(f"[SUCCESS] Build succeeded under {profile['name']} on attempt {attempt}!")
+                      write_diag()
+                      sys.exit(0)
+
+                  if not heal_from_log(output, applied_fixes, added_deps):
+                      log(f"[Tier Exhausted] No more automatic fixes matched under {profile['name']}.")
+                      log("--- Last 80 lines of Gradle output ---")
+                      log("\n".join(output.splitlines()[-80:]))
+                      break
+
+          log("\n[FATAL] All build tiers and self-healing fallbacks exhausted.")
+          write_diag()
+          sys.exit(1)
+          EOF
+
+      - name: Verify Generated APK Integrity
+        run: |
+          APK=$(find build-proj/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "$APK" ] || [ ! -s "$APK" ]; then
+            echo "ERROR: Expected APK not found or empty."
+            exit 1
+          fi
+          echo "Verified APK: $APK ($(du -h "$APK" | cut -f1))"
+          unzip -l "$APK" | head -n 25
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: NFCman-debug.apk
+          path: build-proj/app/build/outputs/apk/debug/*.apk
+          archive: false
+
+      - name: Upload Diagnostics Log (Always)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NFCman-build-diagnostics
+          path: build-diagnostics.log
+          if-no-files-found: ignore
