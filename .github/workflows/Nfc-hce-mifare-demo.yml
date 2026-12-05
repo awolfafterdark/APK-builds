@@ -2,8 +2,10 @@ name: Build English Android APKs
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-translated-apks:
@@ -36,77 +38,55 @@ jobs:
           import re
           import time
           import xml.etree.ElementTree as ET
-          from deep_translator import GoogleTranslator
+          from deep_translator import GoogleTranslator, MyMemoryTranslator
 
-          translator = GoogleTranslator(source='auto', target='en')
-          cache = {}
+          # Match actual non-Latin scripts (CJK, Kana, Hangul, Cyrillic, Arabic, etc.)
+          # Ignores English strings that only contain punctuation like —, …, or •
+          NON_LATIN_RE = re.compile(
+              r'[\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]'
+          )
 
-          # Matches non-ASCII characters (e.g., CJK, accented scripts)
-          NON_ASCII_RE = re.compile(r'[^\x00-\x7F]')
-
-          # Matches tokens that must not be altered by translation:
-          # Kotlin interpolation (${...}, $var), printf/Android formatters (%1$s, %d), escape sequences (\n, \t)
           PLACEHOLDER_RE = re.compile(
               r'(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%(?:\d+\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z%]|\\[ntr"\'\\])'
           )
+          KT_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
-          def translate_safe(text: str) -> str:
-              if not text or not NON_ASCII_RE.search(text):
-                  return text
-              if text in cache:
-                  return cache[text]
-
-              # Mask placeholders so the translator cannot corrupt syntax
+          def mask_placeholders(text: str):
               tokens = []
               def mask(match):
                   tokens.append(match.group(0))
                   return f'__PH{len(tokens) - 1}__'
+              return PLACEHOLDER_RE.sub(mask, text), tokens
 
-              masked = PLACEHOLDER_RE.sub(mask, text)
-              try:
-                  translated = translator.translate(masked) or text
-                  time.sleep(0.15)  # Gentle pacing to avoid rate limits
-              except Exception as e:
-                  print(f"Warning: translation failed for {text!r}: {e}")
-                  return text
-
-              # Restore placeholders (case-insensitive in case translator altered casing)
+          def restore_placeholders(text: str, tokens):
               for idx, token in enumerate(tokens):
-                  translated = re.sub(
+                  text = re.sub(
                       rf'__PH\s*{idx}\s*__',
                       lambda _, t=token: t,
-                      translated,
+                      text,
                       flags=re.IGNORECASE,
                   )
-
-              cache[text] = translated
-              return translated
+              return text
 
           def escape_android_xml(text: str) -> str:
-              # Android strings.xml requires escaping unescaped single quotes
               return re.sub(r"(?<!\\)'", r"\'", text)
 
-          # 1. Translate all Android strings.xml files
+          # 1. Discover files and collect all unique strings needing translation
+          xml_files = []
+          kt_files = []
+          unique_strings = set()
+
           for root_dir, _, files in os.walk('.'):
               for fname in files:
                   if fname == 'strings.xml' and 'res' in root_dir:
                       path = os.path.join(root_dir, fname)
-                      print(f"Translating XML: {path}")
+                      xml_files.append(path)
                       tree = ET.parse(path)
-                      root = tree.getroot()
-                      for elem in root.iter('string'):
-                          if elem.get('translatable') == 'false':
-                              continue
-                          if elem.text and NON_ASCII_RE.search(elem.text):
-                              elem.text = escape_android_xml(translate_safe(elem.text))
-                      tree.write(path, encoding='utf-8', xml_declaration=True)
+                      for elem in tree.getroot().iter('string'):
+                          if elem.get('translatable') != 'false' and elem.text and NON_LATIN_RE.search(elem.text):
+                              unique_strings.add(elem.text)
 
-          # 2. Translate non-ASCII string literals in Kotlin UI source files
-          # Matches standard double-quoted Kotlin strings while respecting escaped quotes
-          KT_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-
-          target_roots = ['card-app/src/main', 'reader-app/src/main', 'reader-app/src/debug']
-          for target in target_roots:
+          for target in ['card-app/src/main', 'reader-app/src/main', 'reader-app/src/debug']:
               if not os.path.exists(target):
                   continue
               for root_dir, _, files in os.walk(target):
@@ -116,24 +96,85 @@ jobs:
                       path = os.path.join(root_dir, fname)
                       with open(path, 'r', encoding='utf-8') as f:
                           content = f.read()
-
-                      if not NON_ASCII_RE.search(content):
+                      if not NON_LATIN_RE.search(content):
                           continue
+                      kt_files.append(path)
+                      for m in KT_STRING_RE.finditer(content):
+                          if NON_LATIN_RE.search(m.group(1)):
+                              unique_strings.add(m.group(1))
 
-                      print(f"Translating Kotlin strings: {path}")
+          print(f"Found {len(unique_strings)} unique non-Latin strings to translate.")
 
-                      def replace_kt_string(match):
-                          inner = match.group(1)
-                          if not NON_ASCII_RE.search(inner):
-                              return match.group(0)
-                          translated = translate_safe(inner)
-                          # Escape any raw double quotes introduced by the translator
-                          translated = re.sub(r'(?<!\\)"', r'\"', translated)
-                          return f'"{translated}"'
+          # 2. Batch-translate with retry + MyMemory fallback
+          translations = {}
+          if unique_strings:
+              orig_list = sorted(unique_strings)
+              masked_pairs = [mask_placeholders(s) for s in orig_list]
+              masked_list = [p[0] for p in masked_pairs]
 
-                      updated = KT_STRING_RE.sub(replace_kt_string, content)
-                      with open(path, 'w', encoding='utf-8') as f:
-                          f.write(updated)
+              google = GoogleTranslator(source='auto', target='en')
+              BATCH_SIZE = 25
+
+              for i in range(0, len(masked_list), BATCH_SIZE):
+                  chunk = masked_list[i:i + BATCH_SIZE]
+                  orig_chunk = orig_list[i:i + BATCH_SIZE]
+                  tokens_chunk = [p[1] for p in masked_pairs[i:i + BATCH_SIZE]]
+
+                  translated_chunk = None
+                  for attempt in range(3):
+                      try:
+                          translated_chunk = google.translate_batch(chunk)
+                          time.sleep(1.0)
+                          break
+                      except Exception as e:
+                          wait = 2 ** (attempt + 1)
+                          print(f"Google batch failed (attempt {attempt + 1}): {e}. Retrying in {wait}s...")
+                          time.sleep(wait)
+
+                  if translated_chunk is None:
+                      print("Falling back to MyMemoryTranslator for this batch...")
+                      mymemory = MyMemoryTranslator(source='autodetect', target='en-US')
+                      translated_chunk = []
+                      for item in chunk:
+                          try:
+                              translated_chunk.append(mymemory.translate(item) or item)
+                              time.sleep(0.5)
+                          except Exception as e:
+                              print(f"Fallback failed for {item!r}: {e}")
+                              translated_chunk.append(item)
+
+                  for orig, trans, tokens in zip(orig_chunk, translated_chunk, tokens_chunk):
+                      translations[orig] = restore_placeholders(trans or orig, tokens)
+
+          # 3. Apply translations to XML files
+          for path in xml_files:
+              tree = ET.parse(path)
+              changed = False
+              for elem in tree.getroot().iter('string'):
+                  if elem.get('translatable') != 'false' and elem.text in translations:
+                      elem.text = escape_android_xml(translations[elem.text])
+                      changed = True
+              if changed:
+                  print(f"Updated XML: {path}")
+                  tree.write(path, encoding='utf-8', xml_declaration=True)
+
+          # 4. Apply translations to Kotlin files
+          for path in kt_files:
+              with open(path, 'r', encoding='utf-8') as f:
+                  content = f.read()
+
+              def replace_kt(match):
+                  inner = match.group(1)
+                  if inner not in translations:
+                      return match.group(0)
+                  trans = re.sub(r'(?<!\\)"', r'\"', translations[inner])
+                  return f'"{trans}"'
+
+              updated = KT_STRING_RE.sub(replace_kt, content)
+              if updated != content:
+                  print(f"Updated Kotlin: {path}")
+                  with open(path, 'w', encoding='utf-8') as f:
+                      f.write(updated)
           EOF
 
       - name: Grant execute permission for Gradle wrapper
