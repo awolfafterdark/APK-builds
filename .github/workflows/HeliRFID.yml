@@ -1,0 +1,238 @@
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/build-helirfid-en.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone HeliRFID Repository
+        run: |
+          git clone --depth 1 https://github.com/js0935/HeliRFID.git src
+
+      - name: Set up Python for Translation
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Free Translator (No Account Required)
+        run: |
+          pip install --quiet deep-translator
+
+      - name: Translate Android UI to English
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+          import glob
+          import time
+          import unicodedata
+          from deep_translator import GoogleTranslator
+
+          translator = GoogleTranslator(source='auto', target='en')
+
+          # Protect printf formatters (%s, %1$d, etc.) and escape sequences (\n, \t)
+          TOKEN_RE = re.compile(r'(%[0-9$#+\-0-9.]*[a-zA-Z]|\\[ntrf])')
+          STRING_TAG_RE = re.compile(r'(<string\b[^>]*>)(.*?)(</string>)', flags=re.DOTALL)
+          LAYOUT_ATTR_RE = re.compile(
+              r'(android:(?:text|hint|title|contentDescription)\s*=\s*")([^"]+)(")'
+          )
+          JAVA_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+          def needs_translation(text):
+              """Only translate if text contains non-ASCII letters (ignores —, …, emojis, etc.)."""
+              return any(
+                  ord(ch) > 127 and unicodedata.category(ch).startswith('L')
+                  for ch in text
+              )
+
+          def mask_tokens(text):
+              tokens = []
+              def repl(m):
+                  idx = len(tokens)
+                  tokens.append(m.group(0))
+                  return f'__T{idx}__'
+              # Also mask literal newlines so we can safely pack 1 string per line
+              masked = TOKEN_RE.sub(repl, text).replace('\r\n', '__NL__').replace('\n', '__NL__')
+              return masked, tokens
+
+          def unmask_tokens(text, tokens):
+              text = re.sub(r'__\s*NL\s*__', '\n', text, flags=re.IGNORECASE)
+              for idx, tok in enumerate(tokens):
+                  text = re.sub(rf'__\s*T\s*{idx}\s*__', tok, text, flags=re.IGNORECASE)
+              return text
+
+          def escape_android_xml(text):
+              text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+              text = text.replace('"', '&quot;')
+              text = re.sub(r"(?<!\\)'", r"\'", text)
+              return text
+
+          def unescape_android_xml(text):
+              text = text.replace(r"\'", "'").replace('&quot;', '"')
+              text = text.replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
+              return text
+
+          def translate_with_retry(payload, max_retries=4):
+              delay = 1.5
+              for attempt in range(max_retries):
+                  try:
+                      time.sleep(0.4)  # Stay safely under 5 req/sec
+                      res = translator.translate(payload)
+                      if res is not None:
+                          return res
+                  except Exception as e:
+                      if attempt == max_retries - 1:
+                          print(f"Warning: translation failed after {max_retries} attempts: {e}")
+                          return None
+                      time.sleep(delay)
+                      delay *= 2
+              return None
+
+          # --- PASS 1: Collect all unique translatable strings ---
+          unique_strings = set()
+
+          strings_path = 'src/app/src/main/res/values/strings.xml'
+          if os.path.exists(strings_path):
+              with open(strings_path, 'r', encoding='utf-8') as f:
+                  for m in STRING_TAG_RE.finditer(f.read()):
+                      if 'translatable="false"' not in m.group(1):
+                          raw = unescape_android_xml(m.group(2))
+                          if needs_translation(raw):
+                              unique_strings.add(raw)
+
+          layout_files = glob.glob('src/app/src/main/res/layout/*.xml')
+          for xml_file in layout_files:
+              with open(xml_file, 'r', encoding='utf-8') as f:
+                  for m in LAYOUT_ATTR_RE.finditer(f.read()):
+                      val = m.group(2)
+                      if not val.startswith('@'):
+                          raw = unescape_android_xml(val)
+                          if needs_translation(raw):
+                              unique_strings.add(raw)
+
+          java_files = glob.glob('src/app/src/main/java/**/*.java', recursive=True)
+          for java_file in java_files:
+              with open(java_file, 'r', encoding='utf-8') as f:
+                  for m in JAVA_STR_RE.finditer(f.read()):
+                      val = m.group(1)
+                      if needs_translation(val):
+                          unique_strings.add(val)
+
+          print(f"Collected {len(unique_strings)} unique strings to translate.")
+
+          # --- PASS 2: Pack into newline-delimited batches (~3,500 chars/req) ---
+          cache = {}
+          items = list(unique_strings)
+          batches = []
+          current_batch = []
+          current_len = 0
+
+          for orig in items:
+              masked, tokens = mask_tokens(orig)
+              entry_len = len(masked) + 1
+              if current_batch and (current_len + entry_len > 3500 or len(current_batch) >= 50):
+                  batches.append(current_batch)
+                  current_batch = []
+                  current_len = 0
+              current_batch.append((orig, masked, tokens))
+              current_len += entry_len
+          if current_batch:
+              batches.append(current_batch)
+
+          print(f"Translating in {len(batches)} batched HTTP requests...")
+
+          for i, batch in enumerate(batches, 1):
+              payload = '\n'.join(masked for _, masked, _ in batch)
+              translated_payload = translate_with_retry(payload)
+
+              if translated_payload is not None:
+                  lines = translated_payload.split('\n')
+                  if len(lines) == len(batch):
+                      for (orig, _, tokens), trans_line in zip(batch, lines):
+                          cache[orig] = unmask_tokens(trans_line, tokens)
+                      continue
+
+              # Fallback: translate items in this batch individually with throttling
+              print(f"Batch {i} line count mismatch or error; falling back to throttled single calls.")
+              for orig, masked, tokens in batch:
+                  res = translate_with_retry(masked)
+                  cache[orig] = unmask_tokens(res, tokens) if res else orig
+
+          # --- PASS 3: Apply translations back to files ---
+          if os.path.exists(strings_path):
+              with open(strings_path, 'r', encoding='utf-8') as f:
+                  content = f.read()
+
+              def repl_string_tag(m):
+                  opening, body, closing = m.group(1), m.group(2), m.group(3)
+                  if 'translatable="false"' in opening:
+                      return m.group(0)
+                  raw = unescape_android_xml(body)
+                  if raw in cache:
+                      return f'{opening}{escape_android_xml(cache[raw])}{closing}'
+                  return m.group(0)
+
+              new_content = STRING_TAG_RE.sub(repl_string_tag, content)
+              with open(strings_path, 'w', encoding='utf-8') as f:
+                  f.write(new_content)
+
+          for xml_file in layout_files:
+              with open(xml_file, 'r', encoding='utf-8') as f:
+                  content = f.read()
+
+              def repl_attr(m):
+                  prefix, val, suffix = m.group(1), m.group(2), m.group(3)
+                  if val.startswith('@'):
+                      return m.group(0)
+                  raw = unescape_android_xml(val)
+                  if raw in cache:
+                      return f'{prefix}{escape_android_xml(cache[raw])}{suffix}'
+                  return m.group(0)
+
+              new_content = LAYOUT_ATTR_RE.sub(repl_attr, content)
+              if new_content != content:
+                  with open(xml_file, 'w', encoding='utf-8') as f:
+                      f.write(new_content)
+
+          for java_file in java_files:
+              with open(java_file, 'r', encoding='utf-8') as f:
+                  content = f.read()
+
+              def repl_java_str(m):
+                  val = m.group(1)
+                  if val in cache:
+                      translated = re.sub(r'(?<!\\)"', r'\"', cache[val])
+                      return f'"{translated}"'
+                  return m.group(0)
+
+              new_content = JAVA_STR_RE.sub(repl_java_str, content)
+              if new_content != content:
+                  with open(java_file, 'w', encoding='utf-8') as f:
+                      f.write(new_content)
+
+          print(f"Translation complete. Applied {len(cache)} unique translations.")
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Build Debug APK
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Translated APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: HeliRFID-English-debug.apk
+          path: src/app/build/outputs/apk/debug/*.apk
+          archive: false
