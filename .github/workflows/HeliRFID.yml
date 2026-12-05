@@ -192,6 +192,55 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Patch Null Paths in app/build.gradle
+        run: |
+          echo "=== Original app/build.gradle ==="
+          nl -ba src/app/build.gradle
+
+          python3 - << 'EOF'
+          import re
+
+          path = "src/app/build.gradle"
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          # Remove signingConfigs { ... } blocks (handles nested braces)
+          def remove_block(src, block_name):
+              pattern = re.compile(rf"\b{block_name}\s*\{{")
+              while True:
+                  m = pattern.search(src)
+                  if not m:
+                      break
+                  start = m.start()
+                  depth = 0
+                  i = m.end() - 1
+                  while i < len(src):
+                      if src[i] == "{":
+                          depth += 1
+                      elif src[i] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              src = src[:start] + src[i + 1:]
+                              break
+                      i += 1
+                  else:
+                      break
+              return src
+
+          text = remove_block(text, "signingConfigs")
+          # Remove any signingConfig assignments inside buildTypes
+          text = re.sub(r"^\s*signingConfig\s+.*$", "", text, flags=re.MULTILINE)
+          # Guard any other file(System.getenv(...)) or file(findProperty(...)) calls
+          text = re.sub(
+              r"file\(\s*(System\.getenv\([^)]+\)|(?:project\.)?findProperty\([^)]+\))\s*\)",
+              r"file(\1 ?: 'dummy')",
+              text,
+          )
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          EOF
+
       - name: Build Debug APK
         working-directory: src
         run: |
