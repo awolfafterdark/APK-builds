@@ -1,0 +1,77 @@
+name: VCam External Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.scheme }}
+    runs-on: macos-26-intel   # -intel is load-bearing; arm64 hosted runners aren't acquired
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scheme: roothide, arch: iphoneos-arm64e, suffix: roothide }
+          - { scheme: rootless, arch: iphoneos-arm64,  suffix: rootless }
+          - { scheme: rootful,  arch: iphoneos-arm,    suffix: rootful  }
+
+    steps:
+      - name: Clone the VCam branch into the workspace
+        uses: actions/checkout@v4
+        with:
+          repository: yiffysec/FaceFusionPro
+          ref: wambam-vcam-build
+          path: src
+          token: ${{ secrets.SRC_TOKEN || github.token }}   # add SRC_TOKEN only if FFP is private
+
+      - name: Install Theos
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.scheme }}" = "roothide" ]; then
+            git clone --recursive https://github.com/roothide/theos.git ~/theos
+          else
+            git clone --recursive https://github.com/theos/theos.git ~/theos
+          fi
+
+      - name: Install iOS SDK
+        run: |
+          set -euo pipefail
+          mkdir -p ~/theos/sdks && cd ~/theos/sdks
+          curl -sSL -o sdk.tar.gz https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
+          tar -xzf sdk.tar.gz --strip-components=1 && rm -f sdk.tar.gz
+          newest="$(ls -d iPhoneOS*.sdk | sort -V | tail -1)"
+          for d in iPhoneOS*.sdk; do [ "$d" = "$newest" ] || rm -rf "$d"; done
+          echo "kept $newest"
+
+      - name: Install ldid
+        run: brew install ldid || brew install ldid-procursus || true
+
+      - name: Set package architecture
+        working-directory: src
+        run: sed -i '' 's/^Architecture: .*/Architecture: ${{ matrix.arch }}/' layout/DEBIAN/control
+
+      - name: Build
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          if [ "${{ matrix.scheme }}" = "rootful" ]; then
+            make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=
+          else
+            make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=${{ matrix.scheme }}
+          fi
+
+      - name: Collect .deb
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for f in packages/*.deb; do cp "$f" "dist/$(basename "$f" .deb)-${{ matrix.suffix }}.deb"; done
+          ls -lh dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wambamvcam-${{ matrix.suffix }}
+          path: src/dist/*.deb
+          if-no-files-found: error
