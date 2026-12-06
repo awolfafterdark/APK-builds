@@ -48,7 +48,7 @@ jobs:
 
       - name: Set package architecture
         working-directory: src
-        run: sed -i '' 's/^Architecture: .*/Architecture: ${{ matrix.arch }}/' layout/DEBIAN/control
+        run: "sed -i '' 's/^Architecture: .*/Architecture: ${{ matrix.arch }}/' layout/DEBIAN/control"
 
       - name: Build
         working-directory: src
